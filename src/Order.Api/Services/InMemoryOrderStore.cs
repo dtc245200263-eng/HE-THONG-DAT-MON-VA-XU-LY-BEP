@@ -1,4 +1,4 @@
-using Order.Api.Contracts;
+﻿using Order.Api.Contracts;
 
 namespace Order.Api.Services;
 
@@ -25,6 +25,7 @@ public sealed class InMemoryOrderStore
 
     public OrderResponse CreateOrder(string customerName, MenuItemDto item, int quantity)
     {
+        var now = DateTimeOffset.UtcNow;
         var order = new OrderResponse(
             Id: Guid.NewGuid(),
             CustomerName: customerName.Trim(),
@@ -32,7 +33,8 @@ public sealed class InMemoryOrderStore
             MenuItemName: item.Name,
             Quantity: quantity,
             TotalPrice: item.Price * quantity,
-            OrderedAt: DateTimeOffset.UtcNow,
+            OrderedAt: now,
+            UpdatedAt: now,
             Status: "Pending");
 
         lock (_syncLock)
@@ -41,6 +43,24 @@ public sealed class InMemoryOrderStore
         }
 
         return order;
+    }
+
+    public OrderResponse? UpdateOrderStatus(Guid id, string status)
+    {
+        lock (_syncLock)
+        {
+            var index = _orders.FindIndex(o => o.Id == id);
+            if (index < 0)
+                return null;
+
+            var updated = _orders[index] with
+            {
+                Status = status,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+            _orders[index] = updated;
+            return updated;
+        }
     }
 
     public IReadOnlyList<OrderResponse> GetOrders(string? status)

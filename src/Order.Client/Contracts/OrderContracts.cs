@@ -19,7 +19,13 @@ public sealed record OrderResponse(
     int Quantity,
     decimal TotalPrice,
     DateTimeOffset OrderedAt,
+    DateTimeOffset UpdatedAt,
     string Status);
+
+public sealed record OrderStatusMessage(
+    Guid OrderId,
+    string Status,
+    DateTimeOffset UpdatedAt);
 
 public sealed record ApiError(
     string Code,

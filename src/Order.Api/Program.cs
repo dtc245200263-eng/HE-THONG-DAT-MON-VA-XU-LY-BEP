@@ -1,24 +1,27 @@
+﻿using Microsoft.AspNetCore.SignalR;
 using Order.Api.Contracts;
+using Order.Api.Hubs;
 using Order.Api.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<InMemoryOrderStore>();
+builder.Services.AddSignalR();
 
 var app = builder.Build();
 
-// 1. Kiểm tra trạng thái API
 app.MapGet("/", () => Results.Ok(new
 {
     service = "Order.Api",
     status = "running"
 }));
 
-// 2. Lấy danh sách món ăn
 app.MapGet("/menu", (InMemoryOrderStore store) =>
     Results.Ok(store.GetMenu()));
 
-// 3. Tạo đơn đặt món mới
-app.MapPost("/orders", (CreateOrderRequest request, InMemoryOrderStore store) =>
+app.MapPost("/orders", (
+    CreateOrderRequest request,
+    InMemoryOrderStore store,
+    IHubContext<OrderHub> hubContext) =>
 {
     if (string.IsNullOrWhiteSpace(request.CustomerName))
     {
@@ -50,10 +53,12 @@ app.MapPost("/orders", (CreateOrderRequest request, InMemoryOrderStore store) =>
     }
 
     var createdOrder = store.CreateOrder(request.CustomerName, menuItem, request.Quantity);
+
+    _ = SimulateKitchenProcessingAsync(createdOrder.Id, store, hubContext);
+
     return Results.Created($"/orders/{createdOrder.Id}", createdOrder);
 });
 
-// 4. Lấy danh sách đơn (lọc tùy chọn qua query string ?status=...)
 app.MapGet("/orders", (string? status, InMemoryOrderStore store) =>
 {
     if (!string.IsNullOrWhiteSpace(status) &&
@@ -67,7 +72,6 @@ app.MapGet("/orders", (string? status, InMemoryOrderStore store) =>
     return Results.Ok(store.GetOrders(status));
 });
 
-// 5. Tra cứu chi tiết một đơn món theo Id
 app.MapGet("/orders/{id:guid}", (Guid id, InMemoryOrderStore store) =>
 {
     var order = store.GetOrderById(id);
@@ -81,4 +85,40 @@ app.MapGet("/orders/{id:guid}", (Guid id, InMemoryOrderStore store) =>
     return Results.Ok(order);
 });
 
+app.MapHub<OrderHub>("/hubs/order-notification");
+
 app.Run();
+
+static async Task SimulateKitchenProcessingAsync(
+    Guid orderId,
+    InMemoryOrderStore store,
+    IHubContext<OrderHub> hubContext)
+{
+    await Task.Delay(TimeSpan.FromSeconds(1));
+    await UpdateAndNotifyAsync(orderId, "Preparing", store, hubContext);
+
+    await Task.Delay(TimeSpan.FromSeconds(2));
+    await UpdateAndNotifyAsync(orderId, "Ready", store, hubContext);
+}
+
+static async Task UpdateAndNotifyAsync(
+    Guid orderId,
+    string status,
+    InMemoryOrderStore store,
+    IHubContext<OrderHub> hubContext)
+{
+    var updatedOrder = store.UpdateOrderStatus(orderId, status);
+    if (updatedOrder is null)
+    {
+        return;
+    }
+
+    var message = new OrderStatusMessage(
+        updatedOrder.Id,
+        updatedOrder.Status,
+        updatedOrder.UpdatedAt);
+
+    await hubContext.Clients
+        .Group(OrderGroups.ForOrder(orderId))
+        .SendAsync("OrderStatusChanged", message);
+}

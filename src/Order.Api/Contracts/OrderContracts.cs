@@ -1,4 +1,4 @@
-namespace Order.Api.Contracts;
+﻿namespace Order.Api.Contracts;
 
 public sealed record MenuItemDto(
     int Id,
@@ -19,7 +19,13 @@ public sealed record OrderResponse(
     int Quantity,
     decimal TotalPrice,
     DateTimeOffset OrderedAt,
+    DateTimeOffset UpdatedAt,
     string Status);
+
+public sealed record OrderStatusMessage(
+    Guid OrderId,
+    string Status,
+    DateTimeOffset UpdatedAt);
 
 public sealed record ApiError(
     string Code,
