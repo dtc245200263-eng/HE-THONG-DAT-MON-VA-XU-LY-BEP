@@ -30,7 +30,7 @@ Client -> Order API -> RabbitMQ -> Kitchen Worker -> RabbitMQ -> Notification Se
 
 ---
 
-## 2. Kiến trúc hiện tại (Tính đến hết Tuần 3 / 9)
+## 2. Kiến trúc hiện tại (Tính đến hết Tuần 4 / 9)
 
 Hệ thống gồm 2 tiến trình độc lập trong solution `HETHONGDATMONVAXULYBEP.slnx`, kết hợp **RESTful API** và **giao tiếp thời gian thực SignalR** trên kho lưu trữ tạm trong bộ nhớ (`InMemoryOrderStore`):
 
@@ -45,13 +45,17 @@ Hệ thống gồm 2 tiến trình độc lập trong solution `HETHONGDATMONVAX
 | `POST` | `/orders` | Tạo đơn đặt món mới (`Pending`) và kích hoạt mô phỏng bếp | `201 Created` | `400 Bad Request` |
 | `GET` | `/orders` | Lấy danh sách đơn hàng (hỗ trợ lọc `?status=...`) | `200 OK` | `400 Bad Request` |
 | `GET` | `/orders/{id}` | Tra cứu chi tiết đơn hàng theo mã `Guid` | `200 OK` | `404 Not Found` |
+| `POST` | `/graphql` | Truy vấn linh hoạt danh sách đơn món hoặc thực đơn theo trường được yêu cầu | `200 OK` | `400 Bad Request` |
 
    * **SignalR Hub (`/hubs/order-notification`):** Cung cấp phương thức `WatchOrder(orderId)` để gom kết nối của máy khách vào nhóm riêng `order:{id}` và đẩy sự kiện `OrderStatusChanged` (`Pending` -> `Preparing` -> `Ready`).
+
+   * **GraphQL tối giản (`POST /graphql`):** Cung cấp root field `orders` và `menu`; máy khách mô tả các trường cần nhận. Executor kiểm tra trường hỗ trợ và trả `400 Bad Request` khi truy vấn rỗng hoặc yêu cầu trường không được công bố. Đây là triển khai học tập tương tự nội dung Chương 4, không thay thế REST cho các thao tác tạo và tra cứu tài nguyên.
 
 2. **`src/Order.Client` (Console Application):**
    * Sử dụng song song `HttpClient` và `HubConnection` (`Microsoft.AspNetCore.SignalR.Client`):
      * Mở kết nối SignalR, gọi `GET /menu`, tạo đơn qua `POST /orders`, tham gia nhóm `WatchOrder` để nhận thông báo đẩy `Preparing` và `Ready` tức thì, sau đó đối chiếu lại bằng `GET /orders/{id}`.
      * Kiểm thử các trường hợp lỗi nghiệp vụ `400 Bad Request` (thiếu tên khách hàng) và `404 Not Found` (mã đơn không tồn tại).
+     * Gửi hai truy vấn GraphQL với tập trường khác nhau để minh họa máy khách chỉ nhận dữ liệu cần dùng.
 
 ---
 
@@ -86,8 +90,8 @@ Hệ thống gồm 2 tiến trình độc lập trong solution `HETHONGDATMONVAX
 * **Tuần 1:** Khởi tạo solution `HETHONGDATMONVAXULYBEP.slnx`, cấu hình môi trường `.NET 10` và tổ chức 2 project `Order.Api`, `Order.Client` *(Hoàn thành)*.
 * **Tuần 2:** Xây dựng RESTful Minimal API (`GET /menu`, `POST /orders`, `GET /orders`, `GET /orders/{id}`), chuẩn hóa DTO, mã lỗi HTTP (`200`, `201`, `400`, `404`) và Console Client kiểm thử *(Hoàn thành)*.
 * **Tuần 3:** Tích hợp SignalR Hub (`/hubs/order-notification`), phân nhóm `order:{id}` và đẩy thông báo trạng thái đơn hàng (`Pending` -> `Preparing` -> `Ready`) theo thời gian thực *(Hoàn thành)*.
-* **Tuần 4:** Mở rộng xử lý trạng thái hủy/lỗi (`Cancelled`) và kiểm thử theo dõi đồng thời nhiều đơn hàng qua SignalR *(Kế hoạch)*.
-* **Tuần 5:** Kết nối cơ sở dữ liệu bền vững (PostgreSQL/SQL Server), thay thế lưu trữ tạm trong bộ nhớ *(Kế hoạch)*.
+* **Tuần 4:** Bổ sung GraphQL tối giản bằng một điểm cuối `/graphql`, cho phép máy khách chọn trường khi truy vấn `orders` và `menu` *(Hoàn thành)*.
+* **Tuần 5:** Mở rộng xử lý trạng thái hủy/lỗi (`Cancelled`) và kết nối cơ sở dữ liệu bền vững (PostgreSQL/SQL Server), thay thế lưu trữ tạm trong bộ nhớ *(Kế hoạch)*.
 * **Tuần 6:** Tích hợp RabbitMQ Message Broker, đẩy yêu cầu đặt món từ `Order.Api` vào hàng đợi *(Kế hoạch)*.
 * **Tuần 7:** Xây dựng dịch vụ xử lý nền `Kitchen.Worker` độc lập nhận đơn từ RabbitMQ, cài đặt ACK/NACK và Idempotency *(Kế hoạch)*.
 * **Tuần 8:** Kết nối sự kiện trạng thái từ `Kitchen.Worker` qua RabbitMQ tới dịch vụ thông báo SignalR *(Kế hoạch)*.

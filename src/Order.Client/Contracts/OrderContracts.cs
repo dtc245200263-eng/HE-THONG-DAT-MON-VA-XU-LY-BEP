@@ -30,3 +30,9 @@ public sealed record OrderStatusMessage(
 public sealed record ApiError(
     string Code,
     string Message);
+
+public sealed record GraphqlRequest(string Query);
+
+public sealed record GraphqlResponse(
+    System.Text.Json.JsonElement? Data,
+    string[]? Errors);

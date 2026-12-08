@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR;
 using Order.Api.Contracts;
 using Order.Api.Hubs;
 using Order.Api.Services;
@@ -8,16 +8,21 @@ builder.Services.AddSingleton<InMemoryOrderStore>();
 builder.Services.AddSignalR();
 
 var app = builder.Build();
+var graphqlExecutor = new SimpleGraphqlExecutor(
+    app.Services.GetRequiredService<InMemoryOrderStore>());
 
+// 1. Kiểm tra trạng thái API
 app.MapGet("/", () => Results.Ok(new
 {
     service = "Order.Api",
     status = "running"
 }));
 
+// 2. Lấy danh sách món ăn
 app.MapGet("/menu", (InMemoryOrderStore store) =>
     Results.Ok(store.GetMenu()));
 
+// 3. Tạo đơn đặt món mới và kích hoạt mô phỏng xử lý tại bếp
 app.MapPost("/orders", (
     CreateOrderRequest request,
     InMemoryOrderStore store,
@@ -54,11 +59,13 @@ app.MapPost("/orders", (
 
     var createdOrder = store.CreateOrder(request.CustomerName, menuItem, request.Quantity);
 
+    // Mô phỏng quá trình chế biến tại bếp (tương tự SimulateGradingAsync trong Chương 3)
     _ = SimulateKitchenProcessingAsync(createdOrder.Id, store, hubContext);
 
     return Results.Created($"/orders/{createdOrder.Id}", createdOrder);
 });
 
+// 4. Lấy danh sách đơn (lọc tùy chọn qua query string ?status=...)
 app.MapGet("/orders", (string? status, InMemoryOrderStore store) =>
 {
     if (!string.IsNullOrWhiteSpace(status) &&
@@ -72,6 +79,7 @@ app.MapGet("/orders", (string? status, InMemoryOrderStore store) =>
     return Results.Ok(store.GetOrders(status));
 });
 
+// 5. Tra cứu chi tiết một đơn món theo Id
 app.MapGet("/orders/{id:guid}", (Guid id, InMemoryOrderStore store) =>
 {
     var order = store.GetOrderById(id);
@@ -85,6 +93,16 @@ app.MapGet("/orders/{id:guid}", (Guid id, InMemoryOrderStore store) =>
     return Results.Ok(order);
 });
 
+// 6. Điểm truy vấn GraphQL duy nhất cho dữ liệu tổng hợp
+app.MapPost("/graphql", (GraphqlRequest request) =>
+{
+    var response = graphqlExecutor.Execute(request.Query);
+    return response.HasErrors
+        ? Results.BadRequest(response)
+        : Results.Ok(response);
+});
+
+// 7. Ánh xạ tuyến SignalR Hub
 app.MapHub<OrderHub>("/hubs/order-notification");
 
 app.Run();

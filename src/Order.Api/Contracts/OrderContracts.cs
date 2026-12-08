@@ -30,3 +30,18 @@ public sealed record OrderStatusMessage(
 public sealed record ApiError(
     string Code,
     string Message);
+
+public sealed record GraphqlRequest(string Query);
+
+public sealed record GraphqlResponse(
+    Dictionary<string, object?>? Data,
+    string[]? Errors)
+{
+    public bool HasErrors => Errors is { Length: > 0 };
+
+    public static GraphqlResponse FromData(Dictionary<string, object?> data) =>
+        new(data, null);
+
+    public static GraphqlResponse FromError(string message) =>
+        new(null, [message]);
+}

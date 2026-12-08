@@ -85,6 +85,19 @@ Console.WriteLine("\n6. Kiem thu duong loi 404 (ma don khong ton tai):");
 await SendAndHandleAsync<OrderResponse>(
     () => http.GetAsync($"/orders/{Guid.NewGuid()}"));
 
+// 8. Chương 4: truy vấn dữ liệu theo trường bằng GraphQL
+Console.WriteLine("\n7. Truy van GraphQL - danh sach don gon:");
+await SendGraphqlQueryAsync(http,
+    "query { orders { id customerName status } }");
+
+Console.WriteLine("\n8. Truy van GraphQL - bang dieu khien bep:");
+await SendGraphqlQueryAsync(http,
+    "query { orders { id menuItemName quantity status orderedAt } }");
+
+Console.WriteLine("\n9. Kiem thu truong GraphQL khong ho tro:");
+await SendGraphqlQueryAsync(http,
+    "query { orders { id secretField } }");
+
 static async Task<T?> SendAndHandleAsync<T>(Func<Task<HttpResponseMessage>> sendAsync)
 {
     using var response = await sendAsync();
@@ -98,4 +111,25 @@ static async Task<T?> SendAndHandleAsync<T>(Func<Task<HttpResponseMessage>> send
     var error = await response.Content.ReadFromJsonAsync<ApiError>();
     Console.WriteLine($"   [API ERROR] {error?.Code}: {error?.Message}");
     return default;
+}
+
+static async Task SendGraphqlQueryAsync(HttpClient http, string query)
+{
+    using var response = await http.PostAsJsonAsync(
+        "/graphql",
+        new GraphqlRequest(query));
+
+    Console.WriteLine($"   [HTTP {(int)response.StatusCode} {response.StatusCode}]");
+
+    var body = await response.Content.ReadFromJsonAsync<GraphqlResponse>();
+    if (!response.IsSuccessStatusCode)
+    {
+        Console.WriteLine($"   [GRAPHQL ERROR] {string.Join(", ", body?.Errors ?? [])}");
+        return;
+    }
+
+    var formattedJson = System.Text.Json.JsonSerializer.Serialize(
+        body?.Data,
+        new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+    Console.WriteLine(formattedJson);
 }
