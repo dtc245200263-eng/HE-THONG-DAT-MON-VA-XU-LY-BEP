@@ -1,11 +1,21 @@
-using Microsoft.AspNetCore.SignalR;
+using Grpc.Net.Client;
 using Order.Api.Contracts;
 using Order.Api.Hubs;
 using Order.Api.Services;
+using Order.Kitchen.Grpc;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<InMemoryOrderStore>();
 builder.Services.AddSignalR();
+var kitchenGrpcAddress = builder.Configuration["KitchenGrpc:Address"]
+    ?? "http://localhost:5101";
+builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(kitchenGrpcAddress));
+builder.Services.AddSingleton(serviceProvider =>
+    new KitchenService.KitchenServiceClient(
+        serviceProvider.GetRequiredService<GrpcChannel>()));
+builder.Services.AddSingleton<KitchenOrderProcessor>();
+builder.Services.AddHostedService(serviceProvider =>
+    serviceProvider.GetRequiredService<KitchenOrderProcessor>());
 
 var app = builder.Build();
 var graphqlExecutor = new SimpleGraphqlExecutor(
@@ -22,11 +32,11 @@ app.MapGet("/", () => Results.Ok(new
 app.MapGet("/menu", (InMemoryOrderStore store) =>
     Results.Ok(store.GetMenu()));
 
-// 3. Tạo đơn đặt món mới và kích hoạt mô phỏng xử lý tại bếp
+// 3. Tạo đơn và chuyển yêu cầu chế biến sang Kitchen.GrpcService
 app.MapPost("/orders", (
     CreateOrderRequest request,
     InMemoryOrderStore store,
-    IHubContext<OrderHub> hubContext) =>
+    KitchenOrderProcessor kitchenProcessor) =>
 {
     if (string.IsNullOrWhiteSpace(request.CustomerName))
     {
@@ -59,8 +69,15 @@ app.MapPost("/orders", (
 
     var createdOrder = store.CreateOrder(request.CustomerName, menuItem, request.Quantity);
 
-    // Mô phỏng quá trình chế biến tại bếp (tương tự SimulateGradingAsync trong Chương 3)
-    _ = SimulateKitchenProcessingAsync(createdOrder.Id, store, hubContext);
+    if (!kitchenProcessor.TryEnqueue(createdOrder))
+    {
+        store.UpdateOrderStatus(createdOrder.Id, "Cancelled");
+        return Results.Json(
+            new ApiError(
+                "KITCHEN_PROCESSOR_UNAVAILABLE",
+                "Khong the tiep nhan yeu cau xu ly don."),
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
 
     return Results.Created($"/orders/{createdOrder.Id}", createdOrder);
 });
@@ -106,37 +123,3 @@ app.MapPost("/graphql", (GraphqlRequest request) =>
 app.MapHub<OrderHub>("/hubs/order-notification");
 
 app.Run();
-
-static async Task SimulateKitchenProcessingAsync(
-    Guid orderId,
-    InMemoryOrderStore store,
-    IHubContext<OrderHub> hubContext)
-{
-    await Task.Delay(TimeSpan.FromSeconds(1));
-    await UpdateAndNotifyAsync(orderId, "Preparing", store, hubContext);
-
-    await Task.Delay(TimeSpan.FromSeconds(2));
-    await UpdateAndNotifyAsync(orderId, "Ready", store, hubContext);
-}
-
-static async Task UpdateAndNotifyAsync(
-    Guid orderId,
-    string status,
-    InMemoryOrderStore store,
-    IHubContext<OrderHub> hubContext)
-{
-    var updatedOrder = store.UpdateOrderStatus(orderId, status);
-    if (updatedOrder is null)
-    {
-        return;
-    }
-
-    var message = new OrderStatusMessage(
-        updatedOrder.Id,
-        updatedOrder.Status,
-        updatedOrder.UpdatedAt);
-
-    await hubContext.Clients
-        .Group(OrderGroups.ForOrder(orderId))
-        .SendAsync("OrderStatusChanged", message);
-}

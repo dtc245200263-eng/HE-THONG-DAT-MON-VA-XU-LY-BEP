@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+option csharp_namespace = "Order.Kitchen.Grpc";
+package order.kitchen;
+
+service KitchenService {
+  rpc PrepareOrder (PrepareOrderRequest) returns (stream OrderStatusUpdate);
+}
+
+message PrepareOrderRequest {
+  string order_id = 1;
+  string customer_name = 2;
+  int32 menu_item_id = 3;
+  string menu_item_name = 4;
+  int32 quantity = 5;
+}
+
+message OrderStatusUpdate {
+  string order_id = 1;
+  string status = 2;
+  int64 updated_at_unix_milliseconds = 3;
+}

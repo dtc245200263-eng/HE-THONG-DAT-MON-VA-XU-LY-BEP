@@ -45,7 +45,10 @@ public sealed class InMemoryOrderStore
         return order;
     }
 
-    public OrderResponse? UpdateOrderStatus(Guid id, string status)
+    public OrderResponse? UpdateOrderStatus(
+        Guid id,
+        string status,
+        DateTimeOffset? updatedAt = null)
     {
         lock (_syncLock)
         {
@@ -56,7 +59,7 @@ public sealed class InMemoryOrderStore
             var updated = _orders[index] with
             {
                 Status = status,
-                UpdatedAt = DateTimeOffset.UtcNow
+                UpdatedAt = updatedAt ?? DateTimeOffset.UtcNow
             };
             _orders[index] = updated;
             return updated;

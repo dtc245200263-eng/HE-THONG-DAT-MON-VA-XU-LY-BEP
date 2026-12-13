@@ -15,16 +15,17 @@ await using var connection = new HubConnectionBuilder()
     .WithAutomaticReconnect()
     .Build();
 
-var readyNotification = new TaskCompletionSource();
+var orderProcessingCompleted = new TaskCompletionSource<string>(
+    TaskCreationOptions.RunContinuationsAsynchronously);
 
 connection.On<OrderStatusMessage>("OrderStatusChanged", message =>
 {
     Console.WriteLine(
         $"   [SIGNALR PUSH] Don {message.OrderId} -> {message.Status} luc {message.UpdatedAt:HH:mm:ss}");
 
-    if (message.Status == "Ready")
+    if (message.Status is "Ready" or "Cancelled")
     {
-        readyNotification.TrySetResult();
+        orderProcessingCompleted.TrySetResult(message.Status);
     }
 });
 
@@ -56,12 +57,16 @@ if (createdOrder is not null)
     Console.WriteLine("\n3. Dang cho thong bao trang thai tu bep (SignalR)...");
 
     var completed = await Task.WhenAny(
-        readyNotification.Task,
+        orderProcessingCompleted.Task,
         Task.Delay(TimeSpan.FromSeconds(10)));
 
-    if (completed != readyNotification.Task)
+    if (completed != orderProcessingCompleted.Task)
     {
         Console.WriteLine("   -> Qua thoi gian cho thong bao Ready.");
+    }
+    else if (await orderProcessingCompleted.Task == "Cancelled")
+    {
+        Console.WriteLine("   -> Bep khong the xu ly don; trang thai da chuyen sang Cancelled.");
     }
 
     // 5. Đọc lại trạng thái cuối cùng bằng REST API (GET /orders/{id})
