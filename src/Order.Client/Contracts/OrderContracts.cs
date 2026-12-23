@@ -9,7 +9,8 @@ public sealed record MenuItemDto(
 public sealed record CreateOrderRequest(
     string CustomerName,
     int MenuItemId,
-    int Quantity);
+    int Quantity,
+    int Priority = 0);
 
 public sealed record OrderResponse(
     Guid Id,
@@ -20,7 +21,8 @@ public sealed record OrderResponse(
     decimal TotalPrice,
     DateTimeOffset OrderedAt,
     DateTimeOffset UpdatedAt,
-    string Status);
+    string Status,
+    int Priority = 0);
 
 public sealed record OrderStatusMessage(
     Guid OrderId,

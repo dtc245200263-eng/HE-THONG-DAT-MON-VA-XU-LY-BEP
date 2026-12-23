@@ -15,7 +15,8 @@ public sealed class SimpleGraphqlExecutor
         "totalPrice",
         "orderedAt",
         "updatedAt",
-        "status"
+        "status",
+        "priority"
     ];
 
     private static readonly string[] SupportedMenuFields =
@@ -134,6 +135,7 @@ public sealed class SimpleGraphqlExecutor
                 "orderedat" => order.OrderedAt,
                 "updatedat" => order.UpdatedAt,
                 "status" => order.Status,
+                "priority" => order.Priority,
                 _ => null
             };
         }

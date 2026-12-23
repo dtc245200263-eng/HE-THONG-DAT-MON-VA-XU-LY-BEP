@@ -1,21 +1,13 @@
-using Grpc.Net.Client;
 using Order.Api.Contracts;
 using Order.Api.Hubs;
 using Order.Api.Services;
-using Order.Kitchen.Grpc;
+using Order.Contracts;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<InMemoryOrderStore>();
 builder.Services.AddSignalR();
-var kitchenGrpcAddress = builder.Configuration["KitchenGrpc:Address"]
-    ?? "http://localhost:5101";
-builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(kitchenGrpcAddress));
-builder.Services.AddSingleton(serviceProvider =>
-    new KitchenService.KitchenServiceClient(
-        serviceProvider.GetRequiredService<GrpcChannel>()));
-builder.Services.AddSingleton<KitchenOrderProcessor>();
-builder.Services.AddHostedService(serviceProvider =>
-    serviceProvider.GetRequiredService<KitchenOrderProcessor>());
+builder.Services.AddSingleton<RabbitMqOrderPublisher>();
+builder.Services.AddHostedService<OrderStatusConsumer>();
 
 var app = builder.Build();
 var graphqlExecutor = new SimpleGraphqlExecutor(
@@ -32,11 +24,13 @@ app.MapGet("/", () => Results.Ok(new
 app.MapGet("/menu", (InMemoryOrderStore store) =>
     Results.Ok(store.GetMenu()));
 
-// 3. Tạo đơn và chuyển yêu cầu chế biến sang Kitchen.GrpcService
-app.MapPost("/orders", (
+// 3. Tạo đơn và gửi công việc chế biến vào RabbitMQ
+app.MapPost("/orders", async (
     CreateOrderRequest request,
     InMemoryOrderStore store,
-    KitchenOrderProcessor kitchenProcessor) =>
+    RabbitMqOrderPublisher publisher,
+    ILogger<Program> logger,
+    CancellationToken cancellationToken) =>
 {
     if (string.IsNullOrWhiteSpace(request.CustomerName))
     {
@@ -50,6 +44,13 @@ app.MapPost("/orders", (
         return Results.BadRequest(new ApiError(
             "INVALID_QUANTITY",
             "So luong mon phai lon hon 0."));
+    }
+
+    if (request.Priority is < 0 or > MessagingNames.MaximumPriority)
+    {
+        return Results.BadRequest(new ApiError(
+            "INVALID_PRIORITY",
+            $"Do uu tien phai tu 0 den {MessagingNames.MaximumPriority}."));
     }
 
     var menuItem = store.GetMenuItem(request.MenuItemId);
@@ -67,19 +68,36 @@ app.MapPost("/orders", (
             $"Mon '{menuItem.Name}' hien tam het."));
     }
 
-    var createdOrder = store.CreateOrder(request.CustomerName, menuItem, request.Quantity);
+    var createdOrder = store.CreateOrder(
+        request.CustomerName,
+        menuItem,
+        request.Quantity,
+        request.Priority);
 
-    if (!kitchenProcessor.TryEnqueue(createdOrder))
+    try
     {
-        store.UpdateOrderStatus(createdOrder.Id, "Cancelled");
+        await publisher.PublishAsync(createdOrder, cancellationToken);
+    }
+    catch (OperationCanceledException)
+    {
+        store.RemoveOrder(createdOrder.Id);
+        throw;
+    }
+    catch (RabbitMqPublishException exception)
+    {
+        logger.LogError(
+            exception,
+            "Could not enqueue order {OrderId}; the order was not accepted.",
+            createdOrder.Id);
+        store.RemoveOrder(createdOrder.Id);
         return Results.Json(
             new ApiError(
-                "KITCHEN_PROCESSOR_UNAVAILABLE",
-                "Khong the tiep nhan yeu cau xu ly don."),
+                "MESSAGE_BROKER_UNAVAILABLE",
+                "Khong the dua don vao hang doi xu ly."),
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
-    return Results.Created($"/orders/{createdOrder.Id}", createdOrder);
+    return Results.Accepted($"/orders/{createdOrder.Id}", createdOrder);
 });
 
 // 4. Lấy danh sách đơn (lọc tùy chọn qua query string ?status=...)

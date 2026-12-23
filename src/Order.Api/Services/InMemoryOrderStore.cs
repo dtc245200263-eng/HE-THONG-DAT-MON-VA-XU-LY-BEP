@@ -23,7 +23,11 @@ public sealed class InMemoryOrderStore
     public MenuItemDto? GetMenuItem(int id) =>
         _menu.FirstOrDefault(m => m.Id == id);
 
-    public OrderResponse CreateOrder(string customerName, MenuItemDto item, int quantity)
+    public OrderResponse CreateOrder(
+        string customerName,
+        MenuItemDto item,
+        int quantity,
+        int priority = 0)
     {
         var now = DateTimeOffset.UtcNow;
         var order = new OrderResponse(
@@ -35,7 +39,8 @@ public sealed class InMemoryOrderStore
             TotalPrice: item.Price * quantity,
             OrderedAt: now,
             UpdatedAt: now,
-            Status: "Pending");
+            Status: "Pending",
+            Priority: priority);
 
         lock (_syncLock)
         {
@@ -43,6 +48,19 @@ public sealed class InMemoryOrderStore
         }
 
         return order;
+    }
+
+    public bool RemoveOrder(Guid id)
+    {
+        lock (_syncLock)
+        {
+            var index = _orders.FindIndex(order => order.Id == id);
+            if (index < 0)
+                return false;
+
+            _orders.RemoveAt(index);
+            return true;
+        }
     }
 
     public OrderResponse? UpdateOrderStatus(

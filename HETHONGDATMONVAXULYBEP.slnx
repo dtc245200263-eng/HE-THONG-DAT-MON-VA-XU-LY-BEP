@@ -1,6 +1,8 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Kitchen.GrpcService/Kitchen.GrpcService.csproj" />
+    <Project Path="src/Kitchen.Worker/Kitchen.Worker.csproj" />
+    <Project Path="src/Order.Contracts/Order.Contracts.csproj" />
     <Project Path="src/Order.Api/Order.Api.csproj" />
     <Project Path="src/Order.Client/Order.Client.csproj" />
   </Folder>
