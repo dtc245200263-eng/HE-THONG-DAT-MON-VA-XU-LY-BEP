@@ -18,24 +18,29 @@ Dự án xây dựng hệ thống phân tán phục vụ quy trình đặt món 
 * **Khách hàng (Client):** Xem danh mục thực đơn, gửi yêu cầu đặt món và theo dõi trạng thái xử lý đơn hàng.
 * **Dịch vụ đặt món (Order API):** Tiếp nhận yêu cầu đặt món qua HTTP/REST, kiểm tra dữ liệu đầu vào, lưu thông tin đơn và đưa đơn vào hàng đợi thông điệp (RabbitMQ). API trả `202 Accepted` khi broker xác nhận đã nhận công việc; trạng thái ban đầu theo nghiệp vụ đặt món là `Pending`.
 * **Bộ phận bếp (Kitchen Worker):** Nhận đơn hàng bất đồng bộ từ hàng đợi RabbitMQ, xử lý chế biến và cập nhật trạng thái theo vòng đời: `Pending` -> `Preparing` -> `Ready` (hoặc `Cancelled`).
-* **Dịch vụ thông báo (Notification Service - SignalR):** Đẩy thông báo thay đổi trạng thái đơn tức thì về giao diện khách hàng.
+* **Dịch vụ thông báo (`Notification.Api` - SignalR):** Đăng ký nhận sự kiện trạng thái từ RabbitMQ, lưu lịch sử thông báo và đẩy cập nhật tức thời về client.
+* **Dịch vụ phân tích (`Analytics.Api`):** Đăng ký độc lập nhận sự kiện tạo đơn và đổi trạng thái để ghi log, minh họa pub/sub một-nhiều.
 
 ### Sơ đồ kiến trúc mục tiêu
 
 ```text
-Client -> Order API -> RabbitMQ -> Kitchen Worker -> RabbitMQ -> Notification Service -> Client
-              |                         |
-              +------> Database <-------+
+Client -> Order API -> RabbitMQ topic exchange -> Kitchen Worker
+              |                   |                    |
+              |                   +--> Analytics.Api <--+
+              |                                        |
+              +--> status projection <-- status event -+
+                                      |
+                         Notification.Api -> SignalR -> Client
 ```
 
 ---
 
-## 2. Kiến trúc hiện tại (Đã áp dụng đến Chương 6)
+## 2. Kiến trúc hiện tại (Đã áp dụng đến Chương 7)
 
-Hệ thống hiện có các tiến trình Order API, Kitchen Worker, Order Client và RabbitMQ broker trong solution `HETHONGDATMONVAXULYBEP.slnx`. REST và GraphQL phục vụ truy cập từ client; RabbitMQ tách rời việc nhận đơn và chế biến; SignalR đẩy trạng thái bếp về client. Dữ liệu đơn hiện vẫn được giữ tạm trong bộ nhớ:
+Hệ thống có Order API, Kitchen Worker, Notification API, Analytics API, Order Client và RabbitMQ broker trong solution `HETHONGDATMONVAXULYBEP.slnx`. RabbitMQ topic exchange vừa định tuyến đơn vào queue công việc của bếp, vừa phát sự kiện đến các subscriber có queue riêng. SignalR chỉ nằm trong Notification API; Order API giữ một subscriber riêng để cập nhật trạng thái cho REST/GraphQL. Đơn hàng vẫn lưu trong bộ nhớ của Order API; lịch sử thông báo được ghi vào file JSON:
 
-1. **`src/Order.Api` (ASP.NET Core Minimal API, RabbitMQ producer/consumer & SignalR Hub):**
-   * Chạy trên `.NET 10` (`net10.0`), tách bạch DTO (`Contracts/OrderContracts.cs`), lưu trữ bộ nhớ (`Services/InMemoryOrderStore.cs`), publisher (`Services/RabbitMqOrderPublisher.cs`), consumer cập nhật trạng thái (`Services/OrderStatusConsumer.cs`) và SignalR Hub (`Hubs/OrderHub.cs`).
+1. **`src/Order.Api` (ASP.NET Core Minimal API và RabbitMQ publisher/projection subscriber):**
+   * Chạy trên `.NET 10` (`net10.0`), tách bạch DTO (`Contracts/OrderContracts.cs`), lưu trữ bộ nhớ (`Services/InMemoryOrderStore.cs`), publisher (`Services/RabbitMqOrderPublisher.cs`) và subscriber trạng thái (`Services/OrderStatusConsumer.cs`). API không giữ SignalR Hub; thông báo realtime thuộc `Notification.Api`.
    * Cung cấp các endpoint RESTful chuẩn kèm mã trạng thái HTTP và cấu trúc lỗi `ApiError`:
 
 | Phương thức | Đường dẫn (URI) | Vai trò | Phản hồi thành công | Phản hồi lỗi |
@@ -47,27 +52,32 @@ Hệ thống hiện có các tiến trình Order API, Kitchen Worker, Order Clie
 | `GET` | `/orders/{id}` | Tra cứu chi tiết đơn hàng theo mã `Guid` | `200 OK` | `404 Not Found` |
 | `POST` | `/graphql` | Truy vấn linh hoạt danh sách đơn món hoặc thực đơn theo trường được yêu cầu | `200 OK` | `400 Bad Request` |
 
-   * **RabbitMQ producer:** Gửi `KitchenOrderMessage` đến queue durable `restaurant.kitchen.orders` qua default exchange, với message persistent, publisher confirms và priority từ 0 đến 10. API trả `202 Accepted` sau broker confirm; nếu không gửi được thì xóa đơn tạm khỏi kho và trả `503`. Trường `Priority` là bài tập mở rộng Chương 6.
+   * **RabbitMQ publisher:** Công bố `OrderReceivedEvent` lên topic exchange durable `restaurant.order.events`, routing key `order.received`. Queue durable `restaurant.kitchen.orders` được bind với routing key này để Worker nhận job; message persistent, có publisher confirms và priority 0–10. API trả `202 Accepted` sau broker confirm.
 
-   * **RabbitMQ consumer:** Lắng nghe queue durable `restaurant.orders.status-updates` với manual ACK. Consumer cập nhật trạng thái hợp lệ, phát SignalR và chỉ ACK sau khi đã xử lý xong; lỗi xử lý sẽ NACK/requeue. Các sự kiện trùng được xử lý lặp an toàn ở mức trạng thái.
+   * **Status projection subscriber:** Queue riêng `restaurant.orders.status-projection` bind với `order.status-changed`, cập nhật kho đơn trong bộ nhớ bằng manual ACK/NACK. Queue riêng giúp cập nhật trạng thái độc lập với Notification và Analytics.
 
-   * **SignalR Hub (`/hubs/order-notification`):** Cung cấp phương thức `WatchOrder(orderId)` để gom kết nối của máy khách vào nhóm riêng `order:{id}` và đẩy sự kiện `OrderStatusChanged` (`Pending` -> `Preparing` -> `Ready`, hoặc `Cancelled` nếu xử lý lỗi).
-
-   * **GraphQL tối giản (`POST /graphql`):** Cung cấp root field `orders` và `menu`; máy khách mô tả các trường cần nhận. Executor kiểm tra trường hỗ trợ và trả `400 Bad Request` khi truy vấn rỗng hoặc yêu cầu trường không được công bố. Đây là triển khai học tập tương tự nội dung Chương 4, không thay thế REST cho các thao tác tạo và tra cứu tài nguyên.
+   * **GraphQL tối giản (`POST /graphql`):** Cung cấp root field `orders` và `menu`; máy khách mô tả các trường cần nhận. Executor kiểm tra trường hỗ trợ và trả `400 Bad Request` khi truy vấn rỗng hoặc yêu cầu trường không được công bố.
 
 2. **`src/Order.Contracts` (hợp đồng message dùng chung):**
-   * Định nghĩa tên queue, `KitchenOrderMessage`, `OrderStatusUpdateMessage` và mức ưu tiên tối đa để producer/consumer thống nhất payload.
+   * Định nghĩa tên topic exchange, routing keys, queue cho từng subscriber, `OrderReceivedEvent`, `OrderStatusChangedEvent` và mức ưu tiên tối đa.
 
 3. **`src/Kitchen.Worker` (dịch vụ xử lý nền):**
-   * Là RabbitMQ consumer độc lập, khai báo cùng durable queue, `prefetchCount=1` và `autoAck:false`.
-   * Xử lý competing consumers, ghi log mức ưu tiên, mô phỏng chế biến, gửi trạng thái qua queue status riêng rồi mới ACK công việc. Message sai định dạng bị NACK không requeue; lỗi chế biến chuyển đơn sang `Cancelled`; nếu không gửi được status thì NACK/requeue công việc.
+   * Là consumer độc lập trên queue công việc durable, `prefetchCount=1`, `autoAck:false`; có thể chạy nhiều worker cạnh tranh cùng một queue.
+   * Mô phỏng chế biến, công bố `Preparing`/`Ready` hoặc `Cancelled` lên topic exchange rồi mới ACK job. Message sai định dạng bị NACK không requeue; lỗi publish trạng thái khiến job được NACK/requeue.
 
-4. **`src/Order.Client` (Console Application):**
+4. **`src/Notification.Api` (subscriber sự kiện và SignalR):**
+   * Có queue riêng `restaurant.notifications.order-events` chỉ bind routing key `order.status-changed`; queue durable, message persistent và manual ACK.
+   * Lưu thông báo idempotent vào `data/order-notifications.json` trước khi đẩy `OrderStatusChanged` đến nhóm SignalR `order:{id}`. API cung cấp `GET /api/orders/{id}/notifications` để xem lịch sử.
+
+5. **`src/Analytics.Api` (subscriber pub/sub):**
+   * Queue riêng `restaurant.analytics.order-events` bind cả `order.received` và `order.status-changed`, ghi routing key, mã sự kiện/đơn và thời điểm nhận vào log. Dừng dịch vụ không làm mất sự kiện sau khi queue durable đã được tạo.
+
+6. **`src/Order.Client` (Console Application):**
    * Là ứng dụng console tương tác, người dùng chọn chức năng và nhập dữ liệu trực tiếp từ bàn phím; không tự tạo đơn mẫu khi khởi động.
-   * Các chức năng gồm xem thực đơn, nhập thông tin tạo đơn, xem danh sách/lọc đơn, tra cứu chi tiết và theo dõi trạng thái qua SignalR, truy vấn danh sách đơn bằng GraphQL.
+   * Kết nối REST/GraphQL tới Order API, SignalR và lịch sử thông báo tới Notification API; hỗ trợ xem thực đơn, đặt món, tra cứu/lọc đơn và xem lịch sử sự kiện cho đơn.
 
-5. **`src/Kitchen.GrpcService` (mẫu độc lập của Chương 5):**
-   * Giữ lại hợp đồng `.proto` và ví dụ gRPC đã học. Luồng đặt món hiện tại chuyển qua RabbitMQ theo Chương 6; Kitchen Worker không gọi trực tiếp dịch vụ gRPC.
+7. **`src/Kitchen.GrpcService` (mẫu độc lập của Chương 5):**
+   * Giữ lại hợp đồng `.proto` và ví dụ gRPC; luồng đặt món hiện tại dùng RabbitMQ.
 
 ---
 
@@ -93,7 +103,7 @@ Hệ thống hiện có các tiến trình Order API, Kitchen Worker, Order Clie
    ```bash
    dotnet run --project src/Order.Api --urls http://localhost:5000
    ```
-   REST API và SignalR Hub sẵn sàng tại `http://localhost:5000`. Cấu hình RabbitMQ nằm trong `src/Order.Api/appsettings.json`.
+   REST/GraphQL sẵn sàng tại `http://localhost:5000`. Cấu hình RabbitMQ nằm trong `src/Order.Api/appsettings.json`.
 
 4. **Khởi chạy Kitchen Worker:** Mở terminal thứ ba:
    ```bash
@@ -101,13 +111,42 @@ Hệ thống hiện có các tiến trình Order API, Kitchen Worker, Order Clie
    ```
    Có thể chạy nhiều tiến trình Kitchen Worker cùng lúc để quan sát RabbitMQ phân phối mỗi message cho một consumer trong nhóm cạnh tranh.
 
-5. **Khởi chạy Order Client tương tác:** Mở terminal thứ tư:
+5. **Khởi chạy Notification API:** Mở terminal thứ tư trước khi tạo đơn đầu tiên:
    ```bash
-   dotnet run --project src/Order.Client -- http://localhost:5000
+   dotnet run --project src/Notification.Api --urls http://localhost:5300
    ```
-   Dùng bàn phím chọn chức năng trên menu. Khi tạo đơn, nhập tên khách hàng, mã món, số lượng và độ ưu tiên; client nhận `202 Accepted`, rồi theo dõi cập nhật trạng thái do bếp gửi qua RabbitMQ và SignalR. Các giá trị không hợp lệ có thể nhập để kiểm tra phản hồi lỗi của API.
+   SignalR Hub chạy tại `http://localhost:5300/hubs/orders`; lịch sử thông báo nằm trong `src/Notification.Api/data/order-notifications.json`.
 
-> Chương 6 dùng hai durable queue với default exchange để giữ luồng đặt món và phản hồi trạng thái realtime. Queue status là phần thích nghi cho yêu cầu đề tài; exchange fanout/Notification Service độc lập thuộc nội dung tiếp theo. API dùng `Pending` thay cho ví dụ `Processing` vì đó là trạng thái nghiệp vụ trong đề tài. Database bền vững, outbox và idempotency vẫn chưa có; vì vậy lưu đơn trong API là tạm thời, còn RabbitMQ cung cấp at-least-once chứ không đảm bảo exactly-once.
+6. **Khởi chạy Analytics API:** Mở terminal thứ năm trước khi tạo đơn đầu tiên:
+   ```bash
+   dotnet run --project src/Analytics.Api
+   ```
+   Theo dõi log để xác nhận nhận được `order.received` và `order.status-changed`.
+
+7. **Khởi chạy Order Client tương tác:** Mở terminal thứ sáu:
+   ```bash
+   dotnet run --project src/Order.Client -- http://localhost:5000 http://localhost:5300
+   ```
+   Dùng bàn phím chọn chức năng. Khi tạo đơn, nhập tên khách hàng, mã món, số lượng và độ ưu tiên; client nhận `202 Accepted`, sau đó nhận trạng thái từ Notification API qua SignalR.
+
+> Chương 7 dùng topic exchange `restaurant.order.events`: `order.received` đưa job vào queue bếp và đồng thời tới Analytics; `order.status-changed` tới các queue riêng của Order API, Notification API và Analytics API. Vì vậy một subscriber dừng sau khi queue đã được tạo sẽ nhận lại message còn tồn trong durable queue khi khởi động lại. Nếu queue chưa từng được khai báo/bind thì RabbitMQ không lưu message riêng cho subscriber đó. Order API vẫn dùng bộ nhớ; Notification API lưu lịch sử JSON. Cả hai subscriber xử lý at-least-once nên cần idempotency; notification store khử trùng theo EventId. Chưa có transactional outbox, DLQ hoặc retry backoff.
+
+### Kiểm tra pub/sub và subscriber tạm dừng
+
+1. Khởi động đủ RabbitMQ, Order API, Worker, Notification API và Analytics API; tạo một đơn. Analytics log phải có `order.received` và `order.status-changed`; client nhận `Preparing` rồi `Ready`.
+2. Dừng Notification API, tạo thêm đơn và chờ Worker xử lý; sau đó khởi động lại Notification API. Các status event được giữ trong queue durable `restaurant.notifications.order-events` và được nhận tiếp. Mở `http://localhost:5300/api/orders/{orderId}/notifications` để xem lịch sử.
+3. File JSON mặc định là `src/Notification.Api/data/order-notifications.json`. Nếu ghi file thất bại tạm thời, Notification API NACK/requeue để không mất event; lỗi kéo dài như hết dung lượng có thể gây redelivery liên tục, nên hệ thống thực tế cần giới hạn retry và DLQ.
+
+### So sánh pub/sub với gọi REST trực tiếp
+
+| Tiêu chí | Topic exchange (đang dùng) | Worker gọi Notification API qua REST |
+| :--- | :--- | :--- |
+| Worker cần biết subscriber | Không; chỉ biết exchange và routing key | Có; cần URL/contract của Notification API |
+| Notification API tạm dừng | Durable queue lưu sự kiện sau khi queue đã được tạo | Request lỗi hoặc cần retry tại worker |
+| Thêm Analytics subscriber | Tạo queue và bind routing key; không đổi Worker | Phải sửa Worker để gọi thêm endpoint |
+| Ràng buộc | Lỏng, bất đồng bộ, eventual consistency | Chặt hơn, đồng bộ theo HTTP |
+
+Bài thực hành chọn pub/sub làm mặc định. Có thể bật biến thể REST để so sánh bằng cách đổi `StatusDelivery:Mode` trong `src/Kitchen.Worker/appsettings.json` thành `NotificationApiRest`; khi đó Worker gọi `/internal/order-status-events` trên Notification API, API gửi SignalR rồi phát lại status event lên exchange để Order API và Analytics vẫn cập nhật. Chuyển lại `RabbitMqTopic` để dùng luồng pub/sub chính. Khi dùng REST, Worker phụ thuộc trực tiếp vào Notification API và phải retry/requeue nếu dịch vụ đó không sẵn sàng.
 
 ---
 
@@ -115,10 +154,10 @@ Hệ thống hiện có các tiến trình Order API, Kitchen Worker, Order Clie
 
 * **Tuần 1:** Khởi tạo solution `HETHONGDATMONVAXULYBEP.slnx`, cấu hình môi trường `.NET 10` và tổ chức 2 project `Order.Api`, `Order.Client` *(Hoàn thành)*.
 * **Tuần 2:** Xây dựng RESTful Minimal API (`GET /menu`, `POST /orders`, `GET /orders`, `GET /orders/{id}`), chuẩn hóa DTO, mã lỗi HTTP (`200`, `201`, `400`, `404`) và Console Client kiểm thử *(Hoàn thành; `POST /orders` được nâng lên `202 Accepted` khi thêm xử lý bất đồng bộ ở Chương 6)*.
-* **Tuần 3:** Tích hợp SignalR Hub (`/hubs/order-notification`), phân nhóm `order:{id}` và đẩy thông báo trạng thái đơn hàng (`Pending` -> `Preparing` -> `Ready`) theo thời gian thực *(Hoàn thành)*.
+* **Tuần 3:** Tích hợp SignalR Hub, phân nhóm `order:{id}` và đẩy thông báo trạng thái đơn hàng (`Pending` -> `Preparing` -> `Ready`) theo thời gian thực *(Hoàn thành; Hub được tách sang Notification API ở Chương 7)*.
 * **Tuần 4:** Bổ sung GraphQL tối giản bằng một điểm cuối `/graphql`, cho phép máy khách chọn trường khi truy vấn `orders` và `menu` *(Hoàn thành)*.
 * **Tuần 5:** Bổ sung `Kitchen.GrpcService`, hợp đồng `.proto`, client stub, xử lý server-streaming trạng thái, deadline, cancellation và lỗi gRPC *(Hoàn thành - Chương 5)*.
 * **Tuần 6:** Tích hợp RabbitMQ, shared message contracts, `202 Accepted`, durable queue/message, priority, `Kitchen.Worker`, manual ACK/NACK và competing consumers *(Hoàn thành - Chương 6)*.
-* **Tuần 7:** Kết nối cơ sở dữ liệu bền vững (PostgreSQL/SQL Server), thay thế lưu trữ tạm trong bộ nhớ *(Kế hoạch)*.
-* **Tuần 8:** Tách sự kiện trạng thái qua exchange fanout và Notification Service; bổ sung idempotency/retry/DLQ *(Kế hoạch - nội dung bài sau)*.
+* **Tuần 7:** Hoàn thiện kiến trúc pub/sub bằng topic exchange, Notification API, Analytics subscriber, queue riêng cho subscriber, SignalR và file JSON lịch sử *(Hoàn thành - Chương 7)*.
+* **Tuần 8:** Kết nối cơ sở dữ liệu bền vững (PostgreSQL/SQL Server), thay thế lưu trữ đơn hàng tạm trong bộ nhớ *(Kế hoạch)*.
 * **Tuần 9:** Đóng gói Docker cho từng service, cấu hình `docker-compose.yml` và hoàn thiện báo cáo *(Kế hoạch)*.

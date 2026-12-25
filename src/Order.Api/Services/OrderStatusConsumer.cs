@@ -1,8 +1,5 @@
 using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.SignalR;
-using Order.Api.Contracts;
-using Order.Api.Hubs;
 using Order.Contracts;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
@@ -12,7 +9,6 @@ namespace Order.Api.Services;
 public sealed class OrderStatusConsumer(
     IConfiguration configuration,
     InMemoryOrderStore orderStore,
-    IHubContext<OrderHub> hubContext,
     ILogger<OrderStatusConsumer> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -30,7 +26,7 @@ public sealed class OrderStatusConsumer(
         {
             try
             {
-                await ConsumeStatusUpdatesAsync(connectionFactory, stoppingToken);
+                await ConsumeStatusEventsAsync(connectionFactory, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -40,13 +36,13 @@ public sealed class OrderStatusConsumer(
             {
                 logger.LogError(
                     exception,
-                    "Order status consumer could not connect to RabbitMQ; retrying in 5 seconds.");
+                    "Order status projection could not connect to RabbitMQ; retrying in 5 seconds.");
                 await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
             }
         }
     }
 
-    private async Task ConsumeStatusUpdatesAsync(
+    private async Task ConsumeStatusEventsAsync(
         ConnectionFactory connectionFactory,
         CancellationToken stoppingToken)
     {
@@ -55,16 +51,28 @@ public sealed class OrderStatusConsumer(
         await using var channel = await connection.CreateChannelAsync(
             cancellationToken: stoppingToken);
 
+        await channel.ExchangeDeclareAsync(
+            exchange: MessagingNames.OrderEventsExchange,
+            type: ExchangeType.Topic,
+            durable: true,
+            autoDelete: false,
+            arguments: null,
+            cancellationToken: stoppingToken);
         await channel.QueueDeclareAsync(
-            queue: MessagingNames.OrderStatusUpdatesQueue,
+            queue: MessagingNames.OrderStatusProjectionQueue,
             durable: true,
             exclusive: false,
             autoDelete: false,
             arguments: null,
             cancellationToken: stoppingToken);
+        await channel.QueueBindAsync(
+            queue: MessagingNames.OrderStatusProjectionQueue,
+            exchange: MessagingNames.OrderEventsExchange,
+            routingKey: MessagingNames.OrderStatusChangedRoutingKey,
+            cancellationToken: stoppingToken);
         await channel.BasicQosAsync(
             prefetchSize: 0,
-            prefetchCount: 10,
+            prefetchCount: 1,
             global: false,
             cancellationToken: stoppingToken);
 
@@ -72,23 +80,24 @@ public sealed class OrderStatusConsumer(
         consumer.ReceivedAsync += async (_, eventArgs) =>
         {
             var body = eventArgs.Body.ToArray();
-            OrderStatusUpdateMessage? update;
+            OrderStatusChangedEvent? update;
             try
             {
-                update = JsonSerializer.Deserialize<OrderStatusUpdateMessage>(
+                update = JsonSerializer.Deserialize<OrderStatusChangedEvent>(
                     Encoding.UTF8.GetString(body));
                 if (update is null ||
+                    update.EventId == Guid.Empty ||
                     update.OrderId == Guid.Empty ||
                     update.Status is not ("Preparing" or "Ready" or "Cancelled"))
                 {
-                    throw new JsonException("The order status message is invalid.");
+                    throw new JsonException("The order status event is invalid.");
                 }
             }
             catch (JsonException exception)
             {
                 logger.LogError(
                     exception,
-                    "Discarding malformed order status message {MessageId}.",
+                    "Rejecting malformed order status event {MessageId}.",
                     eventArgs.BasicProperties.MessageId);
                 await channel.BasicNackAsync(
                     eventArgs.DeliveryTag,
@@ -104,7 +113,7 @@ public sealed class OrderStatusConsumer(
                 if (existingOrder is null)
                 {
                     logger.LogWarning(
-                        "Ignoring status update for unknown order {OrderId}.",
+                        "Ignoring status event for unknown in-memory order {OrderId}.",
                         update.OrderId);
                     await channel.BasicAckAsync(
                         eventArgs.DeliveryTag,
@@ -138,35 +147,15 @@ public sealed class OrderStatusConsumer(
                     return;
                 }
 
-                var updatedOrder = isDuplicate
-                    ? existingOrder
-                    : orderStore.UpdateOrderStatus(
+                if (!isDuplicate &&
+                    orderStore.UpdateOrderStatus(
                         update.OrderId,
                         update.Status,
-                        update.UpdatedAt);
-
-                if (updatedOrder is null)
+                        update.UpdatedAt) is null)
                 {
-                    logger.LogWarning(
-                        "Order {OrderId} disappeared while applying a status update.",
-                        update.OrderId);
-                    await channel.BasicAckAsync(
-                        eventArgs.DeliveryTag,
-                        multiple: false,
-                        cancellationToken: stoppingToken);
-                    return;
+                    throw new InvalidOperationException(
+                        $"Order {update.OrderId} disappeared while applying its status event.");
                 }
-
-                var notification = new OrderStatusMessage(
-                    updatedOrder.Id,
-                    updatedOrder.Status,
-                    updatedOrder.UpdatedAt);
-                await hubContext.Clients
-                    .Group(OrderGroups.ForOrder(update.OrderId))
-                    .SendAsync(
-                        "OrderStatusChanged",
-                        notification,
-                        stoppingToken);
 
                 await channel.BasicAckAsync(
                     eventArgs.DeliveryTag,
@@ -181,7 +170,7 @@ public sealed class OrderStatusConsumer(
             {
                 logger.LogError(
                     exception,
-                    "Failed to apply status update for order {OrderId}; requeueing it.",
+                    "Failed to apply status event for order {OrderId}; requeueing it.",
                     update.OrderId);
                 await channel.BasicNackAsync(
                     eventArgs.DeliveryTag,
@@ -192,11 +181,15 @@ public sealed class OrderStatusConsumer(
         };
 
         await channel.BasicConsumeAsync(
-            queue: MessagingNames.OrderStatusUpdatesQueue,
+            queue: MessagingNames.OrderStatusProjectionQueue,
             autoAck: false,
             consumer: consumer,
             cancellationToken: stoppingToken);
 
+        logger.LogInformation(
+            "Order API is projecting events from {RoutingKey} using queue {Queue}.",
+            MessagingNames.OrderStatusChangedRoutingKey,
+            MessagingNames.OrderStatusProjectionQueue);
         await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
     }
 }

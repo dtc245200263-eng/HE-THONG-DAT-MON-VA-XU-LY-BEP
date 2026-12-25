@@ -1,4 +1,6 @@
 using System.Text;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Order.Contracts;
 using RabbitMQ.Client;
@@ -8,6 +10,7 @@ namespace Kitchen.Worker;
 
 public sealed class KitchenOrderWorker(
     IConfiguration configuration,
+    IHttpClientFactory httpClientFactory,
     ILogger<KitchenOrderWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -20,6 +23,16 @@ public sealed class KitchenOrderWorker(
             Password = configuration["RabbitMq:Password"] ?? "guest",
             VirtualHost = configuration["RabbitMq:VirtualHost"] ?? "/"
         };
+        var statusDeliveryMode = configuration["StatusDelivery:Mode"] ?? "RabbitMqTopic";
+        if (statusDeliveryMode is not ("RabbitMqTopic" or "NotificationApiRest"))
+        {
+            throw new InvalidOperationException(
+                $"Unsupported status delivery mode '{statusDeliveryMode}'.");
+        }
+
+        var notificationHttpClient = httpClientFactory.CreateClient();
+        notificationHttpClient.BaseAddress = new Uri(
+            configuration["NotificationApi:BaseUrl"] ?? "http://localhost:5300/");
 
         await using var connection =
             await connectionFactory.CreateConnectionAsync(stoppingToken);
@@ -31,6 +44,13 @@ public sealed class KitchenOrderWorker(
                 publisherConfirmationTrackingEnabled: true),
             stoppingToken);
 
+        await statusPublisherChannel.ExchangeDeclareAsync(
+            exchange: MessagingNames.OrderEventsExchange,
+            type: ExchangeType.Topic,
+            durable: true,
+            autoDelete: false,
+            arguments: null,
+            cancellationToken: stoppingToken);
         await consumerChannel.QueueDeclareAsync(
             queue: MessagingNames.KitchenOrdersQueue,
             durable: true,
@@ -41,12 +61,10 @@ public sealed class KitchenOrderWorker(
                 ["x-max-priority"] = MessagingNames.MaximumPriority
             },
             cancellationToken: stoppingToken);
-        await consumerChannel.QueueDeclareAsync(
-            queue: MessagingNames.OrderStatusUpdatesQueue,
-            durable: true,
-            exclusive: false,
-            autoDelete: false,
-            arguments: null,
+        await consumerChannel.QueueBindAsync(
+            queue: MessagingNames.KitchenOrdersQueue,
+            exchange: MessagingNames.OrderEventsExchange,
+            routingKey: MessagingNames.OrderReceivedRoutingKey,
             cancellationToken: stoppingToken);
         await consumerChannel.BasicQosAsync(
             prefetchSize: 0,
@@ -58,10 +76,10 @@ public sealed class KitchenOrderWorker(
         consumer.ReceivedAsync += async (_, eventArgs) =>
         {
             var body = eventArgs.Body.ToArray();
-            KitchenOrderMessage? order;
+            OrderReceivedEvent? order;
             try
             {
-                order = JsonSerializer.Deserialize<KitchenOrderMessage>(
+                order = JsonSerializer.Deserialize<OrderReceivedEvent>(
                     Encoding.UTF8.GetString(body));
                 Validate(order);
             }
@@ -94,12 +112,16 @@ public sealed class KitchenOrderWorker(
                     statusPublisherChannel,
                     order.OrderId,
                     "Preparing",
+                    statusDeliveryMode,
+                    notificationHttpClient,
                     stoppingToken);
                 await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
                 await PublishStatusAsync(
                     statusPublisherChannel,
                     order.OrderId,
                     "Ready",
+                    statusDeliveryMode,
+                    notificationHttpClient,
                     stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -118,6 +140,8 @@ public sealed class KitchenOrderWorker(
                         statusPublisherChannel,
                         order.OrderId,
                         "Cancelled",
+                        statusDeliveryMode,
+                        notificationHttpClient,
                         stoppingToken);
                 }
                 catch (Exception publishException)
@@ -156,9 +180,10 @@ public sealed class KitchenOrderWorker(
         await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
     }
 
-    private static void Validate(KitchenOrderMessage? order)
+    private static void Validate(OrderReceivedEvent? order)
     {
         if (order is null ||
+            order.EventId == Guid.Empty ||
             order.OrderId == Guid.Empty ||
             string.IsNullOrWhiteSpace(order.CustomerName) ||
             order.MenuItemId <= 0 ||
@@ -174,26 +199,48 @@ public sealed class KitchenOrderWorker(
         IChannel channel,
         Guid orderId,
         string status,
+        string statusDeliveryMode,
+        HttpClient notificationHttpClient,
         CancellationToken cancellationToken)
     {
-        var update = new OrderStatusUpdateMessage(
+        var update = new OrderStatusChangedEvent(
+            CreateStatusEventId(orderId, status),
             orderId,
             status,
             DateTimeOffset.UtcNow);
+        if (statusDeliveryMode == "NotificationApiRest")
+        {
+            using var response = await notificationHttpClient.PostAsJsonAsync(
+                "/internal/order-status-events",
+                update,
+                cancellationToken);
+            response.EnsureSuccessStatusCode();
+            return;
+        }
+
         var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(update));
         var properties = new BasicProperties
         {
             ContentType = "application/json",
-            MessageId = $"{orderId}:{status}",
+            MessageId = update.EventId.ToString(),
+            Type = nameof(OrderStatusChangedEvent),
             Persistent = true
         };
 
         await channel.BasicPublishAsync(
-            exchange: string.Empty,
-            routingKey: MessagingNames.OrderStatusUpdatesQueue,
+            exchange: MessagingNames.OrderEventsExchange,
+            routingKey: MessagingNames.OrderStatusChangedRoutingKey,
             mandatory: true,
             basicProperties: properties,
             body: body,
             cancellationToken: cancellationToken);
+    }
+
+    private static Guid CreateStatusEventId(Guid orderId, string status)
+    {
+        var eventIdentity = System.Text.Encoding.UTF8.GetBytes(
+            $"{orderId:N}:{status}");
+        var hash = SHA256.HashData(eventIdentity);
+        return new Guid(hash.AsSpan(0, 16));
     }
 }

@@ -1,11 +1,9 @@
 using Order.Api.Contracts;
-using Order.Api.Hubs;
 using Order.Api.Services;
 using Order.Contracts;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSingleton<InMemoryOrderStore>();
-builder.Services.AddSignalR();
 builder.Services.AddSingleton<RabbitMqOrderPublisher>();
 builder.Services.AddHostedService<OrderStatusConsumer>();
 
@@ -136,8 +134,5 @@ app.MapPost("/graphql", (GraphqlRequest request) =>
         ? Results.BadRequest(response)
         : Results.Ok(response);
 });
-
-// 7. Ánh xạ tuyến SignalR Hub
-app.MapHub<OrderHub>("/hubs/order-notification");
 
 app.Run();

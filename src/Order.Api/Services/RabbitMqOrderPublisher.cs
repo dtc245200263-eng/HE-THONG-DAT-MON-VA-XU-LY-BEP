@@ -23,7 +23,8 @@ public sealed class RabbitMqOrderPublisher(IConfiguration configuration)
     {
         try
         {
-            var message = new KitchenOrderMessage(
+            var message = new OrderReceivedEvent(
+                Guid.NewGuid(),
                 order.Id,
                 order.CustomerName,
                 order.MenuItemId,
@@ -40,6 +41,14 @@ public sealed class RabbitMqOrderPublisher(IConfiguration configuration)
                     publisherConfirmationTrackingEnabled: true),
                 cancellationToken);
 
+            await channel.ExchangeDeclareAsync(
+                exchange: MessagingNames.OrderEventsExchange,
+                type: ExchangeType.Topic,
+                durable: true,
+                autoDelete: false,
+                arguments: null,
+                cancellationToken: cancellationToken);
+
             await channel.QueueDeclareAsync(
                 queue: MessagingNames.KitchenOrdersQueue,
                 durable: true,
@@ -51,18 +60,37 @@ public sealed class RabbitMqOrderPublisher(IConfiguration configuration)
                 },
                 cancellationToken: cancellationToken);
 
+            await channel.QueueBindAsync(
+                queue: MessagingNames.KitchenOrdersQueue,
+                exchange: MessagingNames.OrderEventsExchange,
+                routingKey: MessagingNames.OrderReceivedRoutingKey,
+                cancellationToken: cancellationToken);
+            await channel.QueueDeclareAsync(
+                queue: MessagingNames.OrderStatusProjectionQueue,
+                durable: true,
+                exclusive: false,
+                autoDelete: false,
+                arguments: null,
+                cancellationToken: cancellationToken);
+            await channel.QueueBindAsync(
+                queue: MessagingNames.OrderStatusProjectionQueue,
+                exchange: MessagingNames.OrderEventsExchange,
+                routingKey: MessagingNames.OrderStatusChangedRoutingKey,
+                cancellationToken: cancellationToken);
+
             var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(message));
             var properties = new BasicProperties
             {
                 ContentType = "application/json",
-                MessageId = order.Id.ToString(),
+                MessageId = message.EventId.ToString(),
+                Type = nameof(OrderReceivedEvent),
                 Persistent = true,
                 Priority = (byte)order.Priority
             };
 
             await channel.BasicPublishAsync(
-                exchange: string.Empty,
-                routingKey: MessagingNames.KitchenOrdersQueue,
+                exchange: MessagingNames.OrderEventsExchange,
+                routingKey: MessagingNames.OrderReceivedRoutingKey,
                 mandatory: true,
                 basicProperties: properties,
                 body: body,

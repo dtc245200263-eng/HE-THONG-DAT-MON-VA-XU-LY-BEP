@@ -24,7 +24,8 @@ public sealed record OrderResponse(
     string Status,
     int Priority = 0);
 
-public sealed record OrderStatusMessage(
+public sealed record OrderNotification(
+    Guid EventId,
     Guid OrderId,
     string Status,
     DateTimeOffset UpdatedAt);

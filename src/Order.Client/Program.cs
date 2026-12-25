@@ -3,18 +3,23 @@ using Microsoft.AspNetCore.SignalR.Client;
 using Order.Client.Contracts;
 
 var apiBaseUrl = args.Length > 0 ? args[0].TrimEnd('/') : "http://localhost:5000";
+var notificationBaseUrl = args.Length > 1 ? args[1].TrimEnd('/') : "http://localhost:5300";
 
 using var http = new HttpClient
 {
     BaseAddress = new Uri(apiBaseUrl)
 };
+using var notificationHttp = new HttpClient
+{
+    BaseAddress = new Uri(notificationBaseUrl)
+};
 
 await using var connection = new HubConnectionBuilder()
-    .WithUrl($"{apiBaseUrl}/hubs/order-notification")
+    .WithUrl($"{notificationBaseUrl}/hubs/orders")
     .WithAutomaticReconnect()
     .Build();
 
-connection.On<OrderStatusMessage>("OrderStatusChanged", message =>
+connection.On<OrderNotification>("OrderStatusChanged", message =>
 {
     Console.WriteLine(
         $"\n[THONG BAO SIGNALR] Don {message.OrderId} -> {message.Status} luc {message.UpdatedAt:HH:mm:ss}");
@@ -22,7 +27,8 @@ connection.On<OrderStatusMessage>("OrderStatusChanged", message =>
 });
 
 await connection.StartAsync();
-Console.WriteLine($"Da ket noi Order API va SignalR: {apiBaseUrl}");
+Console.WriteLine($"Da ket noi Order API: {apiBaseUrl}");
+Console.WriteLine($"Da ket noi Notification API qua SignalR: {notificationBaseUrl}");
 
 var isRunning = true;
 while (isRunning)
@@ -34,6 +40,7 @@ while (isRunning)
         "3. Xem danh sach don hang\n" +
         "4. Tra cuu don va theo doi trang thai\n" +
         "5. Truy van don hang bang GraphQL\n" +
+        "6. Xem lich su thong bao\n" +
         "0. Thoat");
     Console.Write("Chon chuc nang: ");
     var input = Console.ReadLine();
@@ -63,6 +70,9 @@ while (isRunning)
                 break;
             case "5":
                 await ShowOrdersWithGraphqlAsync();
+                break;
+            case "6":
+                await ShowNotificationHistoryAsync();
                 break;
             case "0":
                 isRunning = false;
@@ -121,6 +131,7 @@ async Task CreateOrderAsync()
         $"Da tiep nhan don {order.Id}. Trang thai: {order.Status}; tong tien: {order.TotalPrice:N0} VND.");
     await connection.InvokeAsync("WatchOrder", order.Id.ToString());
     Console.WriteLine("Dang theo doi cap nhat trang thai don qua SignalR.");
+    await ShowNotificationHistoryAsync(order.Id);
 }
 
 async Task ShowOrdersAsync()
@@ -180,6 +191,46 @@ async Task ShowOrderDetailsAsync()
     PrintOrder(order);
     await connection.InvokeAsync("WatchOrder", order.Id.ToString());
     Console.WriteLine("Dang theo doi cap nhat trang thai don qua SignalR.");
+    await ShowNotificationHistoryAsync(order.Id);
+}
+
+async Task ShowNotificationHistoryAsync(Guid? requestedOrderId = null)
+{
+    var orderId = requestedOrderId;
+    if (orderId is null)
+    {
+        Console.Write("Nhap ma don (Guid): ");
+        if (!Guid.TryParse(Console.ReadLine()?.Trim(), out var parsedOrderId))
+        {
+            Console.WriteLine("Ma don khong dung dinh dang Guid.");
+            return;
+        }
+
+        orderId = parsedOrderId;
+    }
+
+    using var response = await notificationHttp.GetAsync(
+        $"/api/orders/{orderId}/notifications");
+    PrintResponseStatus(response);
+    if (!response.IsSuccessStatusCode)
+    {
+        await PrintApiErrorAsync(response);
+        return;
+    }
+
+    var notifications =
+        await response.Content.ReadFromJsonAsync<List<OrderNotification>>() ?? [];
+    if (notifications.Count == 0)
+    {
+        Console.WriteLine("Chua co thong bao nao cho don hang nay.");
+        return;
+    }
+
+    foreach (var notification in notifications)
+    {
+        Console.WriteLine(
+            $"Thong bao {notification.OrderId}: {notification.Status} luc {notification.UpdatedAt:HH:mm:ss}");
+    }
 }
 
 async Task ShowOrdersWithGraphqlAsync()
